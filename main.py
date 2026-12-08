@@ -78,6 +78,10 @@ def run_backend(cfg, model, states, keyframes, K):
     factor_graph = FactorGraph(model, keyframes, K, device)
     retrieval_database = load_retriever(model)
 
+    vamr_backend = None
+    if config.get("vamr_log_dir"):
+        from mast3r_slam.vamr_log import backend as vamr_backend
+
     mode = states.get_mode()
     while mode is not Mode.TERMINATED:
         mode = states.get_mode()
@@ -87,6 +91,9 @@ def run_backend(cfg, model, states, keyframes, K):
         if mode == Mode.RELOC:
             frame = states.get_frame()
             success = relocalization(frame, keyframes, factor_graph, retrieval_database)
+            if vamr_backend is not None:
+                vamr_backend({"event": "reloc", "frame_id": int(frame.frame_id), "success": bool(success),
+                              "n_kf": len(keyframes)})
             if success:
                 states.set_mode(Mode.TRACKING)
             states.dequeue_reloc()
@@ -136,6 +143,14 @@ def run_backend(cfg, model, states, keyframes, K):
             factor_graph.solve_GN_calib()
         else:
             factor_graph.solve_GN_rays()
+
+        if vamr_backend is not None:
+            ii, jj = factor_graph.ii, factor_graph.jj
+            lc_added = [int(j) for j in sorted(lc_inds)
+                        if bool((((ii == j) & (jj == idx)) | ((ii == idx) & (jj == j))).any())]
+            vamr_backend({"event": "kf_opt", "kf": int(idx), "frame_id": int(frame.frame_id),
+                          "retrieval": [int(j) for j in retrieval_inds], "lc_candidates": sorted(int(j) for j in lc_inds),
+                          "lc_added": lc_added, "n_edges": int(ii.numel())})
 
         with states.lock:
             if len(states.global_optimizer_tasks) > 0:
