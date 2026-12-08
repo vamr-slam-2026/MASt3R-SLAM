@@ -21,6 +21,12 @@ class FrameTracker:
 
         self.reset_idx_f2k()
 
+        # vamr instrumentation: a runner sets vamr = True to get vamr_info after each track()
+        # (read-only values of this call). False (default): nothing is recorded or computed.
+        self.vamr = False
+        self.vamr_info = None
+        self.vamr_opt = None
+
     # Initialize with identity indexing of size (1,n)
     def reset_idx_f2k(self):
         self.idx_f2k = None
@@ -65,8 +71,20 @@ class FrameTracker:
         valid_kf = valid_match_k & valid_Q
 
         match_frac = valid_opt.sum() / valid_opt.numel()
+        if self.vamr:
+            self.vamr_opt = None
+            self.vamr_info = {
+                "ref_kf_id": len(self.keyframes) - 1,
+                "match_frac": float(match_frac),
+                "mean_C": float(((Cf + Ck) / 2)[valid_opt].mean()) if valid_opt.any() else float("nan"),
+                "mean_Q": float(Qk[valid_opt].mean()) if valid_opt.any() else float("nan"),
+                "skipped": False,
+                "cholesky_failed": False,
+            }
         if match_frac < self.cfg["min_match_frac"]:
             print(f"Skipped frame {frame.frame_id}")
+            if self.vamr:
+                self.vamr_info["skipped"] = True
             return False, [], True
 
         try:
@@ -90,6 +108,8 @@ class FrameTracker:
                 )
         except Exception as e:
             print(f"Cholesky failed {frame.frame_id}")
+            if self.vamr:
+                self.vamr_info["cholesky_failed"] = True
             return False, [], True
 
         frame.T_WC = T_WCf
@@ -108,6 +128,13 @@ class FrameTracker:
         )
 
         new_kf = min(match_frac_k, unique_frac_f) < self.cfg["match_frac_thresh"]
+        if self.vamr:
+            self.vamr_info.update(
+                kf_overlap=float(min(match_frac_k, unique_frac_f)),
+                T_CkCf=T_CkCf.data.detach().cpu().reshape(-1).tolist(),
+                track_iters=self.vamr_opt[0] if self.vamr_opt else None,
+                final_cost=self.vamr_opt[1] if self.vamr_opt else None,
+            )
 
         # Rest idx if new keyframe
         if new_kf:
@@ -208,6 +235,9 @@ class FrameTracker:
             if step == self.cfg["max_iters"] - 1:
                 print(f"max iters reached {last_error}")
 
+        if self.vamr:
+            self.vamr_opt = (step + 1, float(new_cost))
+
         # Assign new pose based on relative pose
         T_WCf = T_WCk * T_CkCf
 
@@ -259,6 +289,9 @@ class FrameTracker:
 
             if step == self.cfg["max_iters"] - 1:
                 print(f"max iters reached {last_error}")
+
+        if self.vamr:
+            self.vamr_opt = (step + 1, float(new_cost))
 
         # Assign new pose based on relative pose
         T_WCf = T_WCk * T_CkCf
