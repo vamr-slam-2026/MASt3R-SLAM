@@ -156,10 +156,14 @@ if __name__ == "__main__":
     parser.add_argument("--save-as", default="default")
     parser.add_argument("--no-viz", action="store_true")
     parser.add_argument("--calib", default="")
+    parser.add_argument("--vamr-log", default="", help="vamr instrumentation: write raw per-frame records to this dir")
 
     args = parser.parse_args()
 
     load_config(args.config)
+    if args.vamr_log:
+        # read by the backend process (mast3r_slam/vamr_log.py); not a setting of the algorithm
+        config["vamr_log_dir"] = str(pathlib.Path(args.vamr_log).resolve())
     print(args.dataset)
     print(config)
 
@@ -222,6 +226,13 @@ if __name__ == "__main__":
     tracker = FrameTracker(model, keyframes, device)
     last_msg = WindowMsg()
 
+    vlog = None
+    if args.vamr_log:
+        from mast3r_slam.vamr_log import FrameLog
+
+        vlog = FrameLog(args.vamr_log)
+        tracker.vamr = True
+
     backend = mp.Process(target=run_backend, args=(config, model, states, keyframes, K))
     backend.start()
 
@@ -260,6 +271,8 @@ if __name__ == "__main__":
             if i == 0
             else states.get_frame().T_WC
         )
+        if vlog is not None:
+            vlog.begin(i, mode, keyframes)
         frame = create_frame(i, img, T_WC, img_size=dataset.img_size, device=device)
 
         if mode == Mode.INIT:
@@ -270,6 +283,9 @@ if __name__ == "__main__":
             states.queue_global_optimization(len(keyframes) - 1)
             states.set_mode(Mode.TRACKING)
             states.set_frame(frame)
+            if vlog is not None:
+                vlog.tracked()
+                vlog.end(frame, tracker, False, True, keyframes, states)
             i += 1
             continue
 
@@ -278,11 +294,15 @@ if __name__ == "__main__":
             if try_reloc:
                 states.set_mode(Mode.RELOC)
             states.set_frame(frame)
+            if vlog is not None:
+                vlog.tracked()
 
         elif mode == Mode.RELOC:
             X, C = mast3r_inference_mono(model, frame)
             frame.update_pointmap(X, C)
             states.set_frame(frame)
+            if vlog is not None:
+                vlog.tracked()
             states.queue_reloc()
             # In single threaded mode, make sure relocalization happen for every frame
             while config["single_thread"]:
@@ -303,11 +323,16 @@ if __name__ == "__main__":
                     if len(states.global_optimizer_tasks) == 0:
                         break
                 time.sleep(0.01)
+        if vlog is not None:
+            vlog.end(frame, tracker, try_reloc, add_new_kf, keyframes, states)
         # log time
         if i % 30 == 0:
             FPS = i / (time.time() - fps_timer)
             print(f"FPS: {FPS}")
         i += 1
+
+    if vlog is not None:
+        vlog.keyframes(keyframes)
 
     if dataset.save_results:
         save_dir, seq_name = eval.prepare_savedir(args, dataset)
